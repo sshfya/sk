@@ -4,6 +4,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -187,7 +188,21 @@ void select_gpu(MPI_Comm cart) {
     check_cuda(cudaSetDevice(device), "cudaSetDevice");
 }
 
+// Время на CPU в секундах. Существующие синхронизации завершают работу GPU.
+using Clock = std::chrono::steady_clock;
+
+inline double seconds_since(Clock::time_point begin) {
+    return std::chrono::duration<double>(Clock::now() - begin).count();
+}
+
+enum Metric {
+    StepTime, FinalError, MaximumError, InitTime, ExchangeTime,
+    GpuInit, GpuPack, GpuUnpack, GpuStep, GpuError, HostReduce,
+    HostToDevice, DeviceToHost, MetricCount
+};
+
 struct SolveSystem {
+    double times[MetricCount] = {};
     GridSize size;
     Boundaries boundaries;
     int n_steps, start[3], left[3], right[3], face_count[3];
@@ -230,8 +245,10 @@ struct SolveSystem {
 
 
     void copy(double* destination, const double* source, int count, cudaMemcpyKind direction) {
+        const auto begin = Clock::now();
         check_cuda(cudaMemcpy(destination, source, count * sizeof(double), direction), "cudaMemcpy");
         check_cuda(cudaDeviceSynchronize(), "wait for cudaMemcpy");
+        times[direction == cudaMemcpyHostToDevice ? HostToDevice : DeviceToHost] += seconds_since(begin);
     }
 
     void init() {
@@ -256,9 +273,11 @@ struct SolveSystem {
         }
         copy(sine.data, values.data(), sine_count, cudaMemcpyHostToDevice);
 
+        const auto init_kernel_begin = Clock::now();
         init_kernel<<<blocks, THREADS>>>(grid[1], size, sine.data);
         check_cuda(cudaGetLastError(), "init_kernel");
         check_cuda(cudaDeviceSynchronize(), "init_kernel");
+        times[GpuInit] += seconds_since(init_kernel_begin);
     }
 
     void exchange_faces(int axis, int count) {
@@ -268,23 +287,29 @@ struct SolveSystem {
         int transfer_count = have_left && have_right ? 2 * count : count;
         int face_blocks = blocks_for(count);
 
+        const auto pack_faces_begin = Clock::now();
         pack_faces<<<face_blocks, THREADS>>>(grid[1], device_faces.data, size, axis, count, have_left, have_right);
         check_cuda(cudaGetLastError(), "pack_faces");
         check_cuda(cudaDeviceSynchronize(), "pack_faces");
+        times[GpuPack] += seconds_since(pack_faces_begin);
 
         copy(send.data + offset, device_faces.data + offset, transfer_count, cudaMemcpyDeviceToHost);
 
+        const auto exchange_begin = Clock::now();
         MPI_Sendrecv(send.data, count, MPI_DOUBLE, left[axis], 2*axis,
                      recv.data + count, count, MPI_DOUBLE, right[axis], 2*axis,
                      cart, MPI_STATUS_IGNORE);
         MPI_Sendrecv(send.data + count, count, MPI_DOUBLE, right[axis], 2*axis+1,
                      recv.data, count, MPI_DOUBLE, left[axis], 2*axis+1,
                      cart, MPI_STATUS_IGNORE);
+        times[ExchangeTime] += seconds_since(exchange_begin);
 
         copy(device_faces.data + offset, recv.data + offset, transfer_count, cudaMemcpyHostToDevice);
+        const auto unpack_faces_begin = Clock::now();
         unpack_faces<<<face_blocks, THREADS>>>(grid[1], device_faces.data, size, axis, count, have_left, have_right);
         check_cuda(cudaGetLastError(), "unpack_faces");
         check_cuda(cudaDeviceSynchronize(), "unpack_faces");
+        times[GpuUnpack] += seconds_since(unpack_faces_begin);
 
     }
 
@@ -294,50 +319,55 @@ struct SolveSystem {
                 exchange_faces(axis, face_count[axis]);
 
         double factor = (first ? 0.5 : 1) * tau * tau;
+        const auto step_kernel_begin = Clock::now();
         step_kernel<<<blocks, THREADS>>>(grid[0], grid[1], grid[2], size, boundaries, inverse_h2[0], inverse_h2[1], inverse_h2[2], factor, first);
         check_cuda(cudaGetLastError(), "step_kernel");
         check_cuda(cudaDeviceSynchronize(), "step_kernel");
+        times[GpuStep] += seconds_since(step_kernel_begin);
         std::swap(grid[0], grid[1]);
         std::swap(grid[1], grid[2]);
     }
 
     double max_error(double time) {
         double time_factor = std::cos(frequency * time);
+        const auto error_kernel_begin = Clock::now();
         error_kernel<<<error_blocks, THREADS>>>(grid[1], size, sine.data, time_factor, device_errors.data);
         check_cuda(cudaGetLastError(), "error_kernel");
         check_cuda(cudaDeviceSynchronize(), "error_kernel");
+        times[GpuError] += seconds_since(error_kernel_begin);
         copy(host_errors.data(), device_errors.data, error_blocks * THREADS, cudaMemcpyDeviceToHost);
 
-        return *std::max_element(host_errors.begin(), host_errors.end());
+        const auto reduce_begin = Clock::now();
+        double error = *std::max_element(host_errors.begin(), host_errors.end());
+        times[HostReduce] += seconds_since(reduce_begin);
+        return error;
     }
 
-    void run() {
+    void run(Clock::time_point program_begin) {
         init();
-        double elapsed = 0, error = max_error(0), max_all = error;
+        times[InitTime] = seconds_since(program_begin);
+        double error = max_error(0), max_all = error;
         MPI_Barrier(cart);
         for (int s = 0; s < n_steps; ++s) {
             double begin = MPI_Wtime();
             step(s == 0);
-            elapsed += MPI_Wtime() - begin;
+            times[StepTime] += MPI_Wtime() - begin;
             error = max_error((s + 1) * tau);
             max_all = std::max(max_all, error);
         }
-
-        double local[3] = {elapsed, error, max_all};
-        double global[3];
-        MPI_Reduce(local, global, 3, MPI_DOUBLE, MPI_MAX, 0, cart);
-        if (rank == 0) {
-            std::cout << std::setprecision(17)
-                      << "Execution time: " << global[0] << " s\n"
-                      << "Final error: " << global[1] << '\n'
-                      << "Maximum error: " << global[2] << '\n';
-        }
+        times[FinalError] = error;
+        times[MaximumError] = max_all;
     }
 };
 
 int main(int argc, char** argv) {
+    const auto program_begin = Clock::now();
     if (MPI_Init(&argc, &argv) != MPI_SUCCESS)
         return 1;
+    double global[MetricCount] = {};
+    double reduction = 0;
+    Clock::time_point finish_begin;
+    int rank = -1;
     try {
         int grid_size = 0, n_steps = -1;
         int dims[3] = {0, 0, 0};
@@ -364,7 +394,12 @@ int main(int argc, char** argv) {
         select_gpu(cart);
         {
             SolveSystem solve_system(grid_size, n_steps, size_x, size_y, size_z, tau, cart, dims);
-            solve_system.run();
+            rank = solve_system.rank;
+            solve_system.run(program_begin);
+            finish_begin = Clock::now();
+            // Для каждого этапа берём максимум накопленного времени по процессам.
+            MPI_Reduce(solve_system.times, global, MetricCount, MPI_DOUBLE, MPI_MAX, 0, cart);
+            reduction = seconds_since(finish_begin);
         }
         MPI_Comm_free(&cart);
     } catch (const std::exception& e) {
@@ -373,5 +408,27 @@ int main(int argc, char** argv) {
         return 1;
     }
     MPI_Finalize();
+    if (rank == 0) {
+        const auto end = Clock::now();
+        const double total = std::chrono::duration<double>(end - program_begin).count();
+        const double completion = std::chrono::duration<double>(end - finish_begin).count();
+        std::cout << std::setprecision(17)
+                  << "Execution time: " << global[StepTime] << " s\n"
+                  << "Final error: " << global[FinalError] << "\n"
+                  << "Maximum error: " << global[MaximumError] << "\n"
+                  << "Total time: " << total << " s\n"
+                  << "Initialization time: " << global[InitTime] << " s\n"
+                  << "Completion time: " << completion << " s\n"
+                  << "MPI exchange time: " << global[ExchangeTime] << " s\n"
+                  << "MPI final reduction time: " << reduction << " s\n"
+                  << "GPU initialization kernel: " << global[GpuInit] << " s\n"
+                  << "GPU pack time: " << global[GpuPack] << " s\n"
+                  << "GPU unpack time: " << global[GpuUnpack] << " s\n"
+                  << "GPU step time: " << global[GpuStep] << " s\n"
+                  << "GPU error time: " << global[GpuError] << " s\n"
+                  << "CPU error reduction time: " << global[HostReduce] << " s\n"
+                  << "CPU to GPU time: " << global[HostToDevice] << " s\n"
+                  << "GPU to CPU time: " << global[DeviceToHost] << " s\n";
+    }
     return 0;
 }

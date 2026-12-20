@@ -1,3 +1,4 @@
+#include "cpu_times.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -30,6 +31,7 @@ struct Grid3D {
 };
 
 struct SolveSystem {
+    double times[MetricCount] = {};
     int n_steps;
     double tau;
     int n[3];
@@ -81,13 +83,17 @@ struct SolveSystem {
              + (grid[1](i,j,k-1) - 2*u + grid[1](i,j,k+1)) / h2[2];
     }
     void step(bool first) {
+        auto begin = Clock::now();
         apply_boundaries();
+        times[BoundaryTime] += seconds_since(begin);
+        begin = Clock::now();
         double factor = (first ? 0.5 : 1) * tau * tau;
         for (int i = 1; i <= n[0]; ++i)
             for (int j = 1; j <= n[1]; ++j)
                 for (int k = 1; k <= n[2]; ++k)
                     grid[2](i,j,k) = (first ? grid[1](i,j,k)
                         : 2*grid[1](i,j,k) - grid[0](i,j,k)) + factor * laplacian(i,j,k);
+        times[UpdateTime] += seconds_since(begin);
         grid[0].data.swap(grid[1].data);
         grid[1].data.swap(grid[2].data);
     }
@@ -105,27 +111,32 @@ struct SolveSystem {
         return error;
     }
 
-    void run() {
+    void run(Clock::time_point program_begin) {
+        const auto init_begin = Clock::now();
         init();
-        double elapsed = 0, error = max_error(0), max_all = error;
+        times[InitLoopTime] = seconds_since(init_begin);
+        times[InitTime] = seconds_since(program_begin);
+        auto error_begin = Clock::now();
+        double error = max_error(0), max_all = error;
+        times[ErrorTime] = seconds_since(error_begin);
         for (int s = 0; s <= n_steps; ++s) {
             if (s > 0) {
-                auto begin = std::chrono::system_clock::now();
+                const auto begin = Clock::now();
                 step(s == 1);
-                auto end = std::chrono::system_clock::now();
-                elapsed += std::chrono::duration<double>(end - begin).count();
+                times[StepTime] += seconds_since(begin);
+                error_begin = Clock::now();
                 error = max_error(s * tau);
+                times[ErrorTime] += seconds_since(error_begin);
                 max_all = std::max(max_all, error);
             }
         }
-        std::cout << std::setprecision(17)
-                  << "Execution time: " << elapsed << " s\n"
-                  << "Final error: " << error << '\n'
-                  << "Maximum error: " << max_all << '\n';
+        times[FinalError] = error;
+        times[MaximumError] = max_all;
     }
 };
 
 int main(int argc, char** argv) {
+    const auto program_begin = Clock::now();
     try {
         int grid_size = 0, n_steps = -1;
         double size_x = 0, size_y = 0, size_z = 0, tau = 0;
@@ -142,8 +153,17 @@ int main(int argc, char** argv) {
             else if (key == "--size-z") size_z = std::stod(argv[++i]);
             else throw std::invalid_argument("Unknown option: " + key);
         }
-        SolveSystem solve_system(grid_size, n_steps, size_x, size_y, size_z, tau);
-        solve_system.run();
+        double times[MetricCount];
+        Clock::time_point finish_begin;
+        {
+            SolveSystem solve_system(grid_size, n_steps, size_x, size_y, size_z, tau);
+            solve_system.run(program_begin);
+            std::copy_n(solve_system.times, MetricCount, times);
+            finish_begin = Clock::now();
+        }
+        const auto end = Clock::now();
+        print_times(times, std::chrono::duration<double>(end - program_begin).count(),
+                    std::chrono::duration<double>(end - finish_begin).count(), 0.0);
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << '\n';
         return 1;

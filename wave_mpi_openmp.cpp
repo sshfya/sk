@@ -1,3 +1,4 @@
+#include "cpu_times.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -32,6 +33,7 @@ struct Grid3D {
 };
 
 struct SolveSystem {
+    double times[MetricCount] = {};
     int n_steps;
     double tau;
     int n[3];
@@ -98,12 +100,14 @@ struct SolveSystem {
             return;
         }
 
+        const auto exchange_begin = Clock::now();
         MPI_Sendrecv(&send_left[0], count, MPI_DOUBLE, left[axis], 2*axis,
                      &recv_right[0], count, MPI_DOUBLE, right[axis], 2*axis,
                      cart, MPI_STATUS_IGNORE);
         MPI_Sendrecv(&send_right[0], count, MPI_DOUBLE, right[axis], 2*axis+1,
                      &recv_left[0], count, MPI_DOUBLE, left[axis], 2*axis+1,
                      cart, MPI_STATUS_IGNORE);
+        times[ExchangeTime] += seconds_since(exchange_begin);
     }
 
     void apply_boundaries() {
@@ -154,7 +158,10 @@ struct SolveSystem {
              + (grid[1](i,j,k-1) - 2*u + grid[1](i,j,k+1)) / h2[2];
     }
     void step(bool first) {
+        auto begin = Clock::now();
         apply_boundaries();
+        times[BoundaryTime] += seconds_since(begin);
+        begin = Clock::now();
         double factor = (first ? 0.5 : 1) * tau * tau;
 #pragma omp parallel for schedule(static)
         for (int i = 1; i <= n[0]; ++i)
@@ -162,6 +169,7 @@ struct SolveSystem {
                 for (int k = 1; k <= n[2]; ++k)
                     grid[2](i,j,k) = (first ? grid[1](i,j,k)
                         : 2*grid[1](i,j,k) - grid[0](i,j,k)) + factor * laplacian(i,j,k);
+        times[UpdateTime] += seconds_since(begin);
         grid[0].data.swap(grid[1].data);
         grid[1].data.swap(grid[2].data);
     }
@@ -176,34 +184,38 @@ struct SolveSystem {
         return error;
     }
 
-    void run() {
+    void run(Clock::time_point program_begin) {
+        const auto init_begin = Clock::now();
         init();
-        double elapsed = 0, error = max_error(0), max_all = error;
+        times[InitLoopTime] = seconds_since(init_begin);
+        times[InitTime] = seconds_since(program_begin);
+        auto error_begin = Clock::now();
+        double error = max_error(0), max_all = error;
+        times[ErrorTime] = seconds_since(error_begin);
         MPI_Barrier(cart);
         for (int s = 1; s <= n_steps; ++s) {
             double begin = MPI_Wtime();
             step(s == 1);
-            elapsed += MPI_Wtime() - begin;
+            times[StepTime] += MPI_Wtime() - begin;
+            error_begin = Clock::now();
             error = max_error(s * tau);
+            times[ErrorTime] += seconds_since(error_begin);
             max_all = std::max(max_all, error);
         }
-
-        double local[3] = {elapsed, error, max_all};
-        double global[3];
-        MPI_Reduce(local, global, 3, MPI_DOUBLE, MPI_MAX, 0, cart);
-        if (rank == 0) {
-            std::cout << std::setprecision(17)
-                      << "Execution time: " << global[0] << " s\n"
-                      << "Final error: " << global[1] << '\n'
-                      << "Maximum error: " << global[2] << '\n';
-        }
+        times[FinalError] = error;
+        times[MaximumError] = max_all;
     }
 };
 
 int main(int argc, char** argv) {
+    const auto program_begin = Clock::now();
     int provided;
     if (MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS)
         return 1;
+    double global[MetricCount] = {};
+    double reduction = 0;
+    Clock::time_point finish_begin;
+    int rank = -1;
     try {
         int grid_size = 0, n_steps = -1;
         int d_x = 0, d_y = 0, d_z = 0;
@@ -230,8 +242,15 @@ int main(int argc, char** argv) {
         int periodic[3] = {1, 0, 1};
         MPI_Comm cart;
         MPI_Cart_create(MPI_COMM_WORLD, 3, dims, periodic, 0, &cart);
-        SolveSystem solve_system(grid_size, n_steps, size_x, size_y, size_z, tau, cart, dims);
-        solve_system.run();
+        {
+            SolveSystem solve_system(grid_size, n_steps, size_x, size_y, size_z, tau, cart, dims);
+            rank = solve_system.rank;
+            solve_system.run(program_begin);
+            finish_begin = Clock::now();
+            // Для каждого этапа берём максимум накопленного времени по процессам.
+            MPI_Reduce(solve_system.times, global, MetricCount, MPI_DOUBLE, MPI_MAX, 0, cart);
+            reduction = seconds_since(finish_begin);
+        }
         MPI_Comm_free(&cart);
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << '\n';
@@ -239,5 +258,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     MPI_Finalize();
+    if (rank == 0) {
+        const auto end = Clock::now();
+        const double total = std::chrono::duration<double>(end - program_begin).count();
+        const double completion = std::chrono::duration<double>(end - finish_begin).count();
+        print_times(global, total, completion, reduction);
+    }
     return 0;
 }
